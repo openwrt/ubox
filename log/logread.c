@@ -16,6 +16,8 @@
 #include <sys/stat.h>
 
 #include <fcntl.h>
+#include <limits.h>
+#include <stdbool.h>
 #include <time.h>
 #include <regex.h>
 #include <stdio.h>
@@ -58,8 +60,9 @@ static const struct blobmsg_policy log_policy[] = {
 	[LOG_TIME] = { .name = "time", .type = BLOBMSG_TYPE_INT64 },
 };
 
-static struct uloop_timeout retry;
 static struct uloop_fd sender;
+static struct ustream_fd log_stream;
+static bool log_stream_open;
 static regex_t regexp_preg;
 static const char *log_file, *log_ip, *log_port, *log_prefix, *pid_file, *hostname, *regexp_pattern;
 static int log_type = LOG_STDOUT;
@@ -68,6 +71,9 @@ static int log_timestamp;
 static int logd_conn_tries = LOGD_CONNECT_RETRY;
 static int facility_include;
 static int facility_exclude;
+static time_t log_since;
+static uint32_t log_last_id;
+static bool log_sent, log_resume, log_replay;
 
 /* check for facility filter; return 0 if message shall be dropped */
 static int check_facility_filter(int f)
@@ -89,31 +95,67 @@ static const char* getcodetext(int value, CODE *codetable) {
 	return "<unknown>";
 };
 
-static void log_handle_reconnect(struct uloop_timeout *timeout)
+static bool log_connect(void)
 {
 	sender.fd = usock((log_udp) ? (USOCK_UDP) : (USOCK_TCP), log_ip, log_port);
-	if (sender.fd < 0) {
-		fprintf(stderr, "failed to connect: %m\n");
-		uloop_timeout_set(&retry, 1000);
-	} else {
-		uloop_fd_add(&sender, ULOOP_READ);
+	if (sender.fd < 0)
+		return false;
 
-		if (log_udp < 2)
-			syslog(LOG_INFO, "Logread connected to %s:%s via %s\n",
-				log_ip, log_port, (log_udp) ? ("udp") : ("tcp"));
+	uloop_fd_add(&sender, ULOOP_READ);
 
-		if (log_udp == 1)
-			++log_udp;
-	}
+	if (log_udp < 2)
+		syslog(LOG_INFO, "Logread connected to %s:%s via %s\n",
+			log_ip, log_port, (log_udp) ? ("udp") : ("tcp"));
+
+	if (log_udp == 1)
+		++log_udp;
+
+	return true;
+}
+
+/*
+ * Stop reading the log while there is no connection. logd keeps the
+ * messages, and the main loop asks for them again once it is back.
+ */
+static void log_disconnect(void)
+{
+	uloop_fd_delete(&sender);
+	close(sender.fd);
+	sender.fd = -1;
+	log_resume = true;
+	log_replay = true;
+	uloop_end();
 }
 
 static void log_handle_fd(struct uloop_fd *u, unsigned int events)
 {
-	if (u->eof) {
-		uloop_fd_delete(u);
-		close(sender.fd);
-		sender.fd = -1;
-		uloop_timeout_set(&retry, 1000);
+	if (u->eof)
+		log_disconnect();
+}
+
+/*
+ * logd keeps what was logged since boot, and the first instance to connect
+ * after a boot sends all of that. A later one only sends what is new.
+ */
+static void log_replay_once(bool connected)
+{
+	static char marker[PATH_MAX];
+	int fd;
+
+	if (!pid_file)
+		return;
+
+	if (!connected) {
+		snprintf(marker, sizeof(marker), "%s.replayed", pid_file);
+		if (!access(marker, F_OK))
+			log_since = time(NULL);
+		else
+			log_replay = true;
+	} else if (marker[0] && !log_since) {
+		fd = open(marker, O_CREAT | O_WRONLY, 0600);
+		if (fd >= 0)
+			close(fd);
+		marker[0] = '\0';
 	}
 }
 
@@ -176,7 +218,12 @@ static int log_notify(struct blob_attr *msg)
 	c[strlen(c) - 1] = '\0';
 
 	if (log_type == LOG_NET) {
+		uint32_t id = blobmsg_get_u32(tb[LOG_ID]);
 		int err;
+
+		/* sent by an earlier instance, or before the connection was lost */
+		if (t < log_since || (log_sent && (int32_t)(id - log_last_id) <= 0))
+			return 0;
 
 		snprintf(buf, sizeof(buf), "<%u>", p);
 		strncat(buf, c + 4, 16);
@@ -206,10 +253,10 @@ static int log_notify(struct blob_attr *msg)
 		if (err < 0) {
 			syslog(LOG_INFO, "Failed to send log data to %s:%s via %s\n",
 				log_ip, log_port, (log_udp) ? ("udp") : ("tcp"));
-			uloop_fd_delete(&sender);
-			close(sender.fd);
-			sender.fd = -1;
-			uloop_timeout_set(&retry, 1000);
+			log_disconnect();
+		} else {
+			log_last_id = id;
+			log_sent = true;
 		}
 	} else {
 		snprintf(buf, sizeof(buf), "%s %s%s.%s%s %s\n",
@@ -272,18 +319,29 @@ static void logread_fd_state_cb(struct ustream *s)
 {
 	if (log_follow)
 		logd_conn_tries = LOGD_CONNECT_RETRY;
+	/* a new logd numbers its messages from the start */
+	log_sent = false;
 	uloop_end();
 }
 
 static void logread_fd_cb(struct ubus_request *req, int fd)
 {
-	static struct ustream_fd test_fd;
+	memset(&log_stream, 0, sizeof(log_stream));
 
-	memset(&test_fd, 0, sizeof(test_fd));
+	log_stream.stream.notify_read = logread_fd_data_cb;
+	log_stream.stream.notify_state = logread_fd_state_cb;
+	ustream_fd_init(&log_stream, fd);
+	log_stream_open = true;
+}
 
-	test_fd.stream.notify_read = logread_fd_data_cb;
-	test_fd.stream.notify_state = logread_fd_state_cb;
-	ustream_fd_init(&test_fd, fd);
+static void logread_fd_close(void)
+{
+	if (!log_stream_open)
+		return;
+
+	ustream_free(&log_stream.stream);
+	close(log_stream.fd.fd);
+	log_stream_open = false;
 }
 
 static void logread_setup_output(void)
@@ -295,8 +353,8 @@ static void logread_setup_output(void)
 		openlog("logread", LOG_PID, LOG_DAEMON);
 		log_type = LOG_NET;
 		sender.cb = log_handle_fd;
-		retry.cb = log_handle_reconnect;
-		uloop_timeout_set(&retry, 1000);
+		sender.fd = -1;
+		log_replay_once(false);
 	} else if (log_file) {
 		log_type = LOG_FILE;
 		sender.fd = open(log_file, O_CREAT | O_WRONLY| O_APPEND, 0600);
@@ -395,14 +453,6 @@ int main(int argc, char **argv)
 		}
 	}
 
-	blob_buf_init(&b, 0);
-	blobmsg_add_u8(&b, "stream", 1);
-	blobmsg_add_u8(&b, "oneshot", !log_follow);
-	if (lines)
-		blobmsg_add_u32(&b, "lines", lines);
-	else if (log_follow)
-		blobmsg_add_u32(&b, "lines", 0);
-
 	/* ugly ugly ugly ... we need a real reconnect logic */
 	do {
 		struct ubus_request req = { 0 };
@@ -416,13 +466,39 @@ int main(int argc, char **argv)
 		logd_conn_tries = 0;
 		logread_setup_output();
 
+		/*
+		 * Connect before asking logd for the log. log_notify() cannot
+		 * keep what arrives while there is no connection, and at boot
+		 * that was everything up to when the network came up.
+		 */
+		if (log_type == LOG_NET && sender.fd < 0) {
+			if (log_resume)
+				sleep(1);
+			while (!log_connect())
+				sleep(1);
+			log_replay_once(true);
+		}
+
+		/* Without a number of lines, logd sends all that it has kept. */
+		blob_buf_init(&b, 0);
+		blobmsg_add_u8(&b, "stream", 1);
+		blobmsg_add_u8(&b, "oneshot", !log_follow);
+		if (lines)
+			blobmsg_add_u32(&b, "lines", lines);
+		else if (log_follow && !log_replay)
+			blobmsg_add_u32(&b, "lines", 0);
+		log_resume = false;
+		log_replay = false;
+
 		ubus_invoke_async(ctx, id, "read", b.head, &req);
 		req.fd_cb = logread_fd_cb;
 		ubus_complete_request_async(ctx, &req);
 
 		uloop_run();
+		ubus_abort_request(ctx, &req);
+		logread_fd_close();
 
-	} while (logd_conn_tries--);
+	} while (log_resume || logd_conn_tries--);
 
 	ubus_free(ctx);
 	uloop_done();
