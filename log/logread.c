@@ -449,7 +449,7 @@ static bool logread_wait(int msecs)
 	return wait_done;
 }
 
-static void logread_setup_output(void)
+static void logread_setup_output(int lines)
 {
 	if (sender.fd || sender.cb)
 		return;
@@ -467,6 +467,8 @@ static void logread_setup_output(void)
 			fprintf(stderr, "failed to open %s: %m\n", log_file);
 			exit(-1);
 		}
+		if (log_follow && !lines)
+			log_replay_once();
 	} else {
 		sender.fd = STDOUT_FILENO;
 	}
@@ -579,7 +581,7 @@ int main(int argc, char **argv)
 		}
 		logd_id = id;
 
-		logread_setup_output();
+		logread_setup_output(lines);
 
 		/*
 		 * Connect before asking logd for the log. log_notify() cannot
