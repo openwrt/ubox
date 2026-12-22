@@ -140,10 +140,10 @@ static void log_handle_fd(struct uloop_fd *u, unsigned int events)
 }
 
 /*
- * logd keeps what was logged since boot, and the first instance to connect
- * after a boot sends all of that. A later one only sends what is new.
+ * logd keeps what was logged since boot. The first instance after a boot
+ * asks for all of it, a later one with the same pid file only for new ones.
  */
-static void log_replay_once(bool connected)
+static void log_replay_once(bool have_stream)
 {
 	static char marker[PATH_MAX];
 	int fd;
@@ -151,7 +151,7 @@ static void log_replay_once(bool connected)
 	if (!pid_file)
 		return;
 
-	if (!connected) {
+	if (!have_stream) {
 		snprintf(marker, sizeof(marker), "%s.replayed", pid_file);
 		if (!access(marker, F_OK))
 			log_since = time(NULL);
@@ -340,6 +340,9 @@ static void logread_fd_cb(struct ubus_request *req, int fd)
 	log_stream.stream.notify_state = logread_fd_state_cb;
 	ustream_fd_init(&log_stream, fd);
 	log_stream_open = true;
+	/* only now, as a failed request has to ask again */
+	log_replay = false;
+	log_replay_once(true);
 }
 
 static void logread_fd_close(void)
@@ -421,7 +424,7 @@ static bool logread_wait(int msecs)
 	return wait_done;
 }
 
-static void logread_setup_output(void)
+static void logread_setup_output(int lines)
 {
 	if (sender.fd || sender.cb)
 		return;
@@ -439,6 +442,8 @@ static void logread_setup_output(void)
 			fprintf(stderr, "failed to open %s: %m\n", log_file);
 			exit(-1);
 		}
+		if (log_follow && !lines)
+			log_replay_once(false);
 	} else {
 		sender.fd = STDOUT_FILENO;
 	}
@@ -543,7 +548,7 @@ int main(int argc, char **argv)
 			continue;
 		}
 		logd_conn_tries = 0;
-		logread_setup_output();
+		logread_setup_output(lines);
 
 		/*
 		 * Connect before asking logd for the log. log_notify() cannot
@@ -557,7 +562,6 @@ int main(int argc, char **argv)
 				if (!logread_wait(1000))
 					goto out;
 			}
-			log_replay_once(true);
 		}
 
 		/* Without a number of lines, logd sends all that it has kept. */
@@ -569,7 +573,6 @@ int main(int argc, char **argv)
 		else if (log_follow && !log_replay)
 			blobmsg_add_u32(&b, "lines", 0);
 		log_resume = false;
-		log_replay = false;
 
 		got_stream = false;
 		read_status = 0;
