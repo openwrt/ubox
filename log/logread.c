@@ -15,9 +15,11 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <string.h>
 #include <time.h>
 #include <regex.h>
 #include <stdio.h>
@@ -165,6 +167,27 @@ static void log_replay_once(bool connected)
 	}
 }
 
+static void log_write(int fd, const char *buf, size_t len)
+{
+	ssize_t ret;
+
+	while (len > 0) {
+		ret = write(fd, buf, len);
+		if (ret < 0) {
+			if (errno == EINTR)
+				continue;
+			if (errno == EPIPE)
+				exit(0);
+			fprintf(stderr, "write failed: %m\n");
+			exit(1);
+		}
+		if (ret == 0)
+			exit(1);
+		buf += ret;
+		len -= ret;
+	}
+}
+
 static int log_notify(struct blob_attr *msg)
 {
 	struct blob_attr *tb[__LOG_MAX];
@@ -177,7 +200,6 @@ static int log_notify(struct blob_attr *msg)
 	time_t t;
 	uint32_t t_ms = 0;
 	char *c, *m;
-	int ret = 0;
 
 	if (sender.fd < 0)
 		return 0;
@@ -270,13 +292,13 @@ static int log_notify(struct blob_attr *msg)
 			getcodetext(LOG_FAC(p) << 3, facilitynames),
 			getcodetext(LOG_PRI(p), prioritynames),
 			(blobmsg_get_u32(tb[LOG_SOURCE])) ? ("") : (" kernel:"), m);
-		ret = write(sender.fd, buf, strlen(buf));
+		log_write(sender.fd, buf, strlen(buf));
 	}
 
 	if (log_type == LOG_FILE)
 		fsync(sender.fd);
 
-	return ret;
+	return 0;
 }
 
 static int usage(const char *prog)
