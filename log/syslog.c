@@ -103,10 +103,10 @@ log_next(struct log_head *h, int size)
 }
 
 static uint64_t
-get_kernel_ts(const char *ts_sec, const char *ts_nsec)
+get_kernel_ts(const char *ts_sec, const char *ts_usec)
 {
 	uint64_t ts = strtoull(ts_sec, NULL, 10) * UDEBUG_TS_SEC +
-		      strtoull(ts_nsec, NULL, 10) / 1000;
+		      strtoull(ts_usec, NULL, 10);
 	struct timespec wall, mono;
 
 	if (clock_gettime(CLOCK_REALTIME, &wall) ||
