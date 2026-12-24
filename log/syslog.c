@@ -40,7 +40,14 @@
 #define LOG_DEFAULT_SOCKET	"/dev/log"
 #define SYSLOG_PADDING		16
 
+#define KLOG_DEFAULT_DEV	"/dev/kmsg"
 #define KLOG_DEFAULT_PROC	"/proc/kmsg"
+
+/* the longest record of /dev/kmsg, CONSOLE_EXT_LOG_MAX in older kernels */
+#define KLOG_RECORD_SIZE	8192
+
+/* go back to the main loop after this many records, for the other sources */
+#define KLOG_RECORDS_MAX	64
 
 /* pad the text of an entry so that the next header is aligned */
 #define LOG_ALIGN	__alignof__(struct log_head)
@@ -56,6 +63,7 @@ static char *log_dev = LOG_DEFAULT_SOCKET;
 static int log_size = LOG_DEFAULT_SIZE;
 static struct log_head *log, *log_end, *oldest, *newest;
 static unsigned int current_id = 0;
+static bool klog_backlog;
 static regex_t pat_prio;
 static regex_t pat_tstamp;
 static struct udebug ud;
@@ -152,6 +160,30 @@ log_add_udebug(int priority, char *buf, int size, int source)
 	udebug_entry_add(udb);
 }
 
+static void
+log_get_time(struct timespec *ts, const char *buf, int source)
+{
+	regmatch_t matches[4];
+	uint64_t usec;
+
+	clock_gettime(CLOCK_REALTIME, ts);
+
+	/*
+	 * Kernel messages from before the start of logd have the time in the
+	 * text only. Do not use it for new ones: the kernel clock is not
+	 * adjusted by NTP and drifts away with the uptime.
+	 */
+	if (source != SOURCE_KLOG || !klog_backlog ||
+	    regexec(&pat_tstamp, buf, 4, matches, 0))
+		return;
+
+	usec = get_kernel_ts(&buf[matches[1].rm_so], &buf[matches[2].rm_so]);
+	if (!usec)
+		return;
+
+	ts->tv_sec = usec / UDEBUG_TS_SEC;
+	ts->tv_nsec = usec % UDEBUG_TS_SEC * 1000;
+}
 
 void
 log_add(char *buf, int size, int source)
@@ -234,7 +266,7 @@ log_add(char *buf, int size, int source)
 	newest->id = current_id++;
 	newest->priority = priority;
 	newest->source = source;
-	clock_gettime(CLOCK_REALTIME, &newest->ts);
+	log_get_time(&newest->ts, buf, source);
 	strcpy(newest->data, buf);
 
 	ubus_notify_log(newest);
@@ -286,8 +318,85 @@ klog_cb(struct ustream *s, int bytes)
 	} while (1);
 }
 
+/* undo the \xNN escapes of /dev/kmsg in place */
+static void
+klog_unescape(char *str)
+{
+	unsigned int c;
+	char *out;
+
+	for (out = str; *str; out++) {
+		if (str[0] == '\\' && str[1] == 'x' &&
+		    isxdigit(str[2]) && isxdigit(str[3])) {
+			sscanf(str + 2, "%2x", &c);
+			*out = c;
+			str += 4;
+		} else {
+			*out = *str++;
+		}
+	}
+	*out = 0;
+}
+
+/*
+ * A record is "<priority>,<sequence>,<usec>,<flags>[,...];<text>\n", followed
+ * by lines with the device it belongs to. Add each line of the text in the
+ * format of /proc/kmsg.
+ */
+static void
+klog_add_record(char *rec)
+{
+	static char line[KLOG_RECORD_SIZE + 64];
+	unsigned long long usec;
+	unsigned int prio;
+	char *text, *next;
+	int len;
+
+	text = strchr(rec, ';');
+	if (!text || sscanf(rec, "%u,%*u,%llu,", &prio, &usec) != 2)
+		return;
+
+	text++;
+	text[strcspn(text, "\n")] = 0;
+	klog_unescape(text);
+
+	while ((next = strsep(&text, "\n"))) {
+		len = snprintf(line, sizeof(line), "<%u>[%5llu.%06llu] %s", prio,
+			       usec / 1000000, usec % 1000000, next);
+		log_add(line, len + 1, SOURCE_KLOG);
+	}
+}
+
+static void
+klog_handle_fd(struct uloop_fd *fd, unsigned int events)
+{
+	static char buf[KLOG_RECORD_SIZE + 1];
+	int i, len;
+
+	for (i = 0; i < KLOG_RECORDS_MAX; i++) {
+		len = read(fd->fd, buf, sizeof(buf) - 1);
+		if (len < 0) {
+			/* EPIPE: records were overwritten, continue after them */
+			if (errno == EINTR || errno == EPIPE)
+				continue;
+
+			klog_backlog = false;
+			break;
+		}
+		if (!len)
+			break;
+
+		buf[len] = 0;
+		klog_add_record(buf);
+	}
+}
+
 static struct uloop_fd syslog_fd = {
 	.cb = syslog_handle_fd
+};
+
+static struct uloop_fd klog_fd = {
+	.cb = klog_handle_fd
 };
 
 static struct ustream_fd klog = {
@@ -298,7 +407,25 @@ static struct ustream_fd klog = {
 static int
 klog_open(void)
 {
+	struct stat st;
 	int fd;
+
+	/*
+	 * A read of /proc/kmsg blocks in spite of O_NONBLOCK when another
+	 * reader takes the message first, and all users of syslog() with it.
+	 * Only use it when /dev/kmsg is missing or disabled.
+	 */
+	fd = open(KLOG_DEFAULT_DEV, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd >= 0) {
+		klog_fd.fd = fd;
+		/* poll reports overwritten records as an error, keep the fd */
+		if (!fstat(fd, &st) && S_ISCHR(st.st_mode) &&
+		    !uloop_fd_add(&klog_fd, ULOOP_READ | ULOOP_ERROR_CB)) {
+			klog_backlog = true;
+			return 0;
+		}
+		close(fd);
+	}
 
 	fd = open(KLOG_DEFAULT_PROC, O_RDONLY | O_NONBLOCK);
 	if (fd < 0) {
@@ -407,7 +534,7 @@ log_init(int _log_size)
 		log_size = _log_size;
 
 	regcomp(&pat_prio, "^<([0-9]*)>(.*)", REG_EXTENDED);
-	regcomp(&pat_tstamp, "^\\[[ 0]*([0-9]*).([0-9]*)\\] (.*)", REG_EXTENDED);
+	regcomp(&pat_tstamp, "^\\[[ 0]*([0-9]*).([0-9]*)\\] ?(.*)", REG_EXTENDED);
 
 	if (log_buffer_init(log_size)) {
 		fprintf(stderr, "Failed to allocate log memory\n");
@@ -432,8 +559,13 @@ log_shutdown(void)
 		close(syslog_fd.fd);
 	}
 
-	ustream_free(&klog.stream);
-	close(klog.fd.fd);
+	if (klog_fd.registered) {
+		uloop_fd_delete(&klog_fd);
+		close(klog_fd.fd);
+	} else {
+		ustream_free(&klog.stream);
+		close(klog.fd.fd);
+	}
 	free(log);
 	regfree(&pat_prio);
 	regfree(&pat_tstamp);
