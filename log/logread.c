@@ -80,6 +80,8 @@ static int facility_exclude;
 static time_t log_since;
 static uint32_t log_last_id;
 static bool log_sent, log_resume, log_replay;
+static uint32_t log_kept;
+static char log_marker[PATH_MAX];
 
 /* check for facility filter; return 0 if message shall be dropped */
 static int check_facility_filter(int f)
@@ -140,29 +142,35 @@ static void log_handle_fd(struct uloop_fd *u, unsigned int events)
 }
 
 /*
- * logd keeps what was logged since boot, and the first instance to connect
- * after a boot sends all of that. A later one only sends what is new.
+ * logd keeps what was logged since boot. The first instance after a boot
+ * asks for all of it, a later one with the same pid file only for new ones.
  */
-static void log_replay_once(bool connected)
+static void log_replay_once(void)
 {
-	static char marker[PATH_MAX];
-	int fd;
-
 	if (!pid_file)
 		return;
 
-	if (!connected) {
-		snprintf(marker, sizeof(marker), "%s.replayed", pid_file);
-		if (!access(marker, F_OK))
-			log_since = time(NULL);
-		else
-			log_replay = true;
-	} else if (marker[0] && !log_since) {
-		fd = open(marker, O_CREAT | O_WRONLY, 0600);
-		if (fd >= 0)
-			close(fd);
-		marker[0] = '\0';
+	snprintf(log_marker, sizeof(log_marker), "%s.replayed", pid_file);
+	if (!access(log_marker, F_OK)) {
+		log_since = time(NULL);
+		log_marker[0] = '\0';
+	} else {
+		log_replay = true;
 	}
+}
+
+/* leave the marker once all that logd had kept is through */
+static void log_replay_done(void)
+{
+	int fd;
+
+	if (!log_marker[0] || log_replay)
+		return;
+
+	fd = open(log_marker, O_CREAT | O_WRONLY, 0600);
+	if (fd >= 0)
+		close(fd);
+	log_marker[0] = '\0';
 }
 
 static int log_notify(struct blob_attr *msg)
@@ -318,6 +326,8 @@ static void logread_fd_data_cb(struct ustream *s, int bytes)
 
 		log_notify(a);
 		ustream_consume(s, cur_len);
+		if (log_kept && !--log_kept)
+			log_replay_done();
 	}
 }
 
@@ -325,9 +335,23 @@ static void logread_fd_state_cb(struct ustream *s)
 {
 	if (log_follow)
 		logd_conn_tries = LOGD_CONNECT_RETRY;
-	/* a new logd numbers its messages from the start */
-	log_sent = false;
 	uloop_end();
+}
+
+/* comes before the stream: how many messages from logd's buffer it starts with */
+static void logread_data_cb(struct ubus_request *req, int type, struct blob_attr *msg)
+{
+	static const struct blobmsg_policy policy = {
+		.name = "lines", .type = BLOBMSG_TYPE_INT32
+	};
+	struct blob_attr *tb;
+
+	if (!msg)
+		return;
+
+	blobmsg_parse(&policy, 1, &tb, blob_data(msg), blob_len(msg));
+	if (tb)
+		log_kept = blobmsg_get_u32(tb);
 }
 
 static void logread_fd_cb(struct ubus_request *req, int fd)
@@ -340,6 +364,10 @@ static void logread_fd_cb(struct ubus_request *req, int fd)
 	log_stream.stream.notify_state = logread_fd_state_cb;
 	ustream_fd_init(&log_stream, fd);
 	log_stream_open = true;
+	/* only now, as a failed request has to ask again */
+	log_replay = false;
+	if (!log_kept)
+		log_replay_done();
 }
 
 static void logread_fd_close(void)
@@ -421,7 +449,7 @@ static bool logread_wait(int msecs)
 	return wait_done;
 }
 
-static void logread_setup_output(void)
+static void logread_setup_output(int lines)
 {
 	if (sender.fd || sender.cb)
 		return;
@@ -431,7 +459,7 @@ static void logread_setup_output(void)
 		log_type = LOG_NET;
 		sender.cb = log_handle_fd;
 		sender.fd = -1;
-		log_replay_once(false);
+		log_replay_once();
 	} else if (log_file) {
 		log_type = LOG_FILE;
 		sender.fd = open(log_file, O_CREAT | O_WRONLY| O_APPEND, 0600);
@@ -439,6 +467,8 @@ static void logread_setup_output(void)
 			fprintf(stderr, "failed to open %s: %m\n", log_file);
 			exit(-1);
 		}
+		if (log_follow && !lines)
+			log_replay_once();
 	} else {
 		sender.fd = STDOUT_FILENO;
 	}
@@ -447,7 +477,7 @@ static void logread_setup_output(void)
 int main(int argc, char **argv)
 {
 	struct ubus_context *ctx;
-	uint32_t id;
+	uint32_t id, logd_id = 0;
 	const char *ubus_socket = NULL;
 	int ch, ret, lines = 0;
 	static struct blob_buf b;
@@ -543,7 +573,15 @@ int main(int argc, char **argv)
 			continue;
 		}
 		logd_conn_tries = 0;
-		logread_setup_output();
+
+		/* a new logd counts from the start and has only new messages */
+		if (logd_id && id != logd_id) {
+			log_sent = false;
+			log_replay = true;
+		}
+		logd_id = id;
+
+		logread_setup_output(lines);
 
 		/*
 		 * Connect before asking logd for the log. log_notify() cannot
@@ -557,7 +595,6 @@ int main(int argc, char **argv)
 				if (!logread_wait(1000))
 					goto out;
 			}
-			log_replay_once(true);
 		}
 
 		/* Without a number of lines, logd sends all that it has kept. */
@@ -569,12 +606,13 @@ int main(int argc, char **argv)
 		else if (log_follow && !log_replay)
 			blobmsg_add_u32(&b, "lines", 0);
 		log_resume = false;
-		log_replay = false;
 
 		got_stream = false;
+		log_kept = 0;
 		read_status = 0;
 		reply_timeout.cb = logread_reply_timeout;
 		ubus_invoke_async(ctx, id, "read", b.head, &req);
+		req.data_cb = logread_data_cb;
 		req.fd_cb = logread_fd_cb;
 		req.complete_cb = logread_complete_cb;
 		ubus_complete_request_async(ctx, &req);
