@@ -101,6 +101,7 @@ read_log(struct ubus_context *ctx, struct ubus_object *obj,
 	struct blob_attr *tb[__READ_MAX] = {};
 	struct log_head *l;
 	unsigned int count = 0;
+	uint32_t kept = 0;
 	int fds[2];
 	int ret;
 	bool stream = true;
@@ -140,7 +141,13 @@ read_log(struct ubus_context *ctx, struct ubus_object *obj,
 			ret = ustream_write(&cl->s.stream, (void *) b.head, blob_len(b.head) + sizeof(struct blob_attr), false);
 			if (ret < 0)
 				break;
+			kept++;
 		}
+
+		/* tell where the new messages start */
+		blob_buf_init(&b, 0);
+		blobmsg_add_u32(&b, "lines", kept);
+		ubus_send_reply(ctx, req, b.head);
 
 		if (oneshot) {
 			cl->s.stream.notify_write = client_notify_write;
