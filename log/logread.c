@@ -335,8 +335,6 @@ static void logread_fd_state_cb(struct ustream *s)
 {
 	if (log_follow)
 		logd_conn_tries = LOGD_CONNECT_RETRY;
-	/* a new logd numbers its messages from the start */
-	log_sent = false;
 	uloop_end();
 }
 
@@ -477,7 +475,7 @@ static void logread_setup_output(void)
 int main(int argc, char **argv)
 {
 	struct ubus_context *ctx;
-	uint32_t id;
+	uint32_t id, logd_id = 0;
 	const char *ubus_socket = NULL;
 	int ch, ret, lines = 0;
 	static struct blob_buf b;
@@ -573,6 +571,14 @@ int main(int argc, char **argv)
 			continue;
 		}
 		logd_conn_tries = 0;
+
+		/* a new logd counts from the start and has only new messages */
+		if (logd_id && id != logd_id) {
+			log_sent = false;
+			log_replay = true;
+		}
+		logd_id = id;
+
 		logread_setup_output();
 
 		/*
