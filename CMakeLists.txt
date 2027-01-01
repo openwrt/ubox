@@ -50,6 +50,10 @@ INSTALL(TARGETS validate
 FIND_PATH(uci_include_dir uci.h)
 INCLUDE_DIRECTORIES(${uci_include_dir})
 
+FIND_PATH(uci_include_dir uci.h)
+FIND_PATH(udebug_include_dir NAMES udebug.h REQUIRED)
+INCLUDE_DIRECTORIES(${uci_include_dir} ${udebug_include_dir})
+
 ADD_EXECUTABLE(validate_data validate/cli.c)
 TARGET_LINK_LIBRARIES(validate_data ubox uci validate)
 INSTALL(TARGETS validate_data
@@ -57,7 +61,7 @@ INSTALL(TARGETS validate_data
 )
 
 ADD_EXECUTABLE(logd log/logd.c log/syslog.c)
-TARGET_LINK_LIBRARIES(logd ubox ubus udebug)
+TARGET_LINK_LIBRARIES(logd ubox ubus ${CMAKE_DL_LIBS})
 INSTALL(TARGETS logd
 	RUNTIME DESTINATION sbin
 )
